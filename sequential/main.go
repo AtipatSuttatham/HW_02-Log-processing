@@ -16,32 +16,41 @@ func main() {
 	// fmt.Println("Starting Sequential Log Processor...")
 	fmt.Println("Starting Concurrent Log Processor...")
 
+	
 	logDir := "./logs"
 	if _, err := os.Stat(logDir); os.IsNotExist(err) {
 		logDir = "../logs"
 	}
 
+	// เรียก scanFiles("./logs")
 	filesChan := scanFiles(logDir)
-
+	// สร้าง results channel และ done channel
 	resultsChan := make(chan string, 100) // Buffer ไว้เล็กน้อยเพื่อลดการรอ
 	doneChan := make(chan bool)
+	// สร้าง sync.WaitGroup
 	var wg sync.WaitGroup
 
+	// เริ่ม Writer (Sink) ใน Goroutine แยก
 	go writeSummary(resultsChan, doneChan)
 
 	numWorkers := 10 
 	fmt.Printf("Spawning %d workers...\n", numWorkers)
 
+	// เริ่ม Workers (เช่น 5-10 ตัว) ใน Loopเรียก go processLog(...)
 	for i := 0; i < numWorkers; i++ {
+		// อย่าลืม wg.Add(1)
 		wg.Add(1)
 		go processLog(filesChan, resultsChan, &wg)
 	}
 
+	// รอให้ Workers ทั้งหมดทำงานเสร็จ (wg.Wait())
 	wg.Wait()
 	fmt.Println("All workers finished processing.")
 
+	// ปิด results channel (เพื่อบอก Writer ว่าไม่มีข้อมูลแล้ว)
 	close(resultsChan)
 
+	// รอสัญญาณจาก done channel (เพื่อให้มั่นใจว่าไฟล์ถูกเขียนจนเสร็จสมบูรณ์)
 	<-doneChan
 	fmt.Println("Writer finished writing to summary.txt.")
 
@@ -176,9 +185,9 @@ func scanFiles(dir string) <-chan string {
     // 1. สร้าง Channel
     out := make(chan string)
 
-    // 2. Start Goroutine
+    // 2. Start Goroutine เพื่ออ่านชื่อไฟล์ (ioutil.ReadDir หรือ os.ReadDir)
     go func() {
-        // 4. อย่าลืม close channel เมื่อส่งหมด (ใช้ defer เพื่อให้ทำงานแน่นอนเมื่อจบฟังก์ชัน)
+        // 4. อย่าลืม close channel เมื่อส่งหมด 
         defer close(out)
 
         entries, err := os.ReadDir(dir)
@@ -194,34 +203,29 @@ func scanFiles(dir string) <-chan string {
         }
     }()
 
-    // 5. คืนค่า Channel ทันที (ไม่ต้องรอ loop จบ)
+    // 5. คืนค่า Channel 
     return out
 }
 
 func processLog(files <-chan string, results chan<- string, wg *sync.WaitGroup) {
-	// เมื่อฟังก์ชันจบการทำงาน (ไม่เหลือไฟล์ใน channel แล้ว) ให้ลด Counter ของ WaitGroup
 	defer wg.Done()
 
-	// Loop รับชื่อไฟล์จาก channel จนกว่า channel จะถูก close
+	// Loop รับชื่อไฟล์จาก channel 
 	for path := range files {
-		
-		// TIP: การใช้ Anonymous Function (ฟังก์ชันไม่มีชื่อ) ครอบไว้ 
-		// เพื่อให้ defer file.Close() ทำงานทันทีเมื่อจบแต่ละไฟล์
-		// ป้องกันปัญหา "File Descriptor Exhaustion" (เปิดไฟล์ค้างไว้เยอะเกินไป)
 		func() {
+			// เปิดไฟล์
 			file, err := os.Open(path)
 			if err != nil {
-				// ถ้าเปิดไฟล์ไม่ได้ ให้ข้ามไฟล์นี้ไปเลย (หรือ log error ตามต้องการ)
 				return 
 			}
+			// ปิดไฟล์
 			defer file.Close()
-
+			// ใช้ bufio.Scanner อ่านทีละบรรทัด
 			scanner := bufio.NewScanner(file)
 			for scanner.Scan() {
 				line := scanner.Text()
-				// ถ้าพบบรรทัดที่มีคำว่า "ERROR"
+				// ถ้า strings.Contains(line, "ERROR") -> ส่งเข้า results
 				if strings.Contains(line, "ERROR") {
-					// ส่งบรรทัดนั้นเข้า Channel ผลลัพธ์
 					results <- line 
 				}
 			}
@@ -229,32 +233,28 @@ func processLog(files <-chan string, results chan<- string, wg *sync.WaitGroup) 
 	}
 }
 func writeSummary(results <-chan string, done chan<- bool) {
-	// 1. สร้างไฟล์ summary.txt
+	// สร้างไฟล์ summary.txt
 	file, err := os.Create("summary.txt")
 	if err != nil {
 		fmt.Println("Error creating file:", err)
-		// ส่งสัญญาณ done เพื่อกันไม่ให้ Main Deadlock (แม้จะทำงานไม่สำเร็จก็ตาม)
 		done <- true
 		return
 	}
 	defer file.Close()
 
-	// ใช้ bufio.NewWriter เพื่อประสิทธิภาพ (เขียนลง Ram ก่อน แล้วค่อย Flush ลง Disk)
 	writer := bufio.NewWriter(file)
 
-	// 2. Loop รับข้อมูลจาก results channel
-	// Loop นี้จะทำงานไปเรื่อยๆ จนกว่า results channel จะถูก Close จากฝั่งต้นทาง
+	// Loop รับข้อมูลจาก results channel
 	for line := range results {
-		// เขียนลงไฟล์ (อย่าลืมเติม \n เพราะ channel มักส่งมาแต่ข้อความ)
+		// เขียนลงไฟล์
 		_, err := writer.WriteString(line + "\n")
 		if err != nil {
 			fmt.Println("Error writing line:", err)
 		}
 	}
 
-	// *สำคัญ* ดันข้อมูลที่ตกค้างใน Buffer ลงไฟล์ให้หมดก่อนจบ
 	writer.Flush()
 
-	// 3. ส่งสัญญาณ done <- true
+	// ส่งสัญญาณ done <- true
 	done <- true
 }
